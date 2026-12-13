@@ -1,0 +1,1 @@
+/home/cinnamon-jp/dotfiles/toolbox/AGENTS.md
