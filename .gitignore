@@ -1,0 +1,7 @@
+output.pdf
+history.json
+history.json.bak
+history.json.tmp*
+coverage.out
+/assign-table
+/assign-table.exe

@@ -1,0 +1,128 @@
+package config
+
+import (
+	"fmt"
+	"strings"
+)
+
+// ValidatedConfig represents a fully validated, deterministic dormitory configuration.
+type ValidatedConfig struct {
+	Title         string
+	Floors        []FloorConfig
+	FixedRoles    []FixedRole
+	FacilityRooms []int
+	VacantRooms   []int
+}
+
+// FloorConfig holds sorted room numbers and YAML-ordered task quotas for one floor.
+type FloorConfig struct {
+	Floor int
+	Rooms []int
+	Tasks []TaskQuota
+}
+
+// FixedRole holds a fixed committee/officer role name and its sorted room numbers.
+type FixedRole struct {
+	Name  string
+	Rooms []int
+}
+
+// TaskQuota represents a single task quota on a floor.
+type TaskQuota struct {
+	Name   string
+	Count  int
+	IsAuto bool
+}
+
+// ValidationError records a structured configuration error with YAML path and source location.
+type ValidationError struct {
+	Path    string
+	Line    int
+	Col     int
+	Message string
+}
+
+func (e ValidationError) Error() string {
+	switch {
+	case e.Path != "" && e.Line > 0 && e.Col > 0:
+		return fmt.Sprintf("%s (%d行目:%d列目): %s", e.Path, e.Line, e.Col, e.Message)
+	case e.Path != "" && e.Line > 0:
+		return fmt.Sprintf("%s (%d行目): %s", e.Path, e.Line, e.Message)
+	case e.Path != "":
+		return fmt.Sprintf("%s: %s", e.Path, e.Message)
+	case e.Line > 0 && e.Col > 0:
+		return fmt.Sprintf("%d行目:%d列目: %s", e.Line, e.Col, e.Message)
+	case e.Line > 0:
+		return fmt.Sprintf("%d行目: %s", e.Line, e.Message)
+	default:
+		return e.Message
+	}
+}
+
+// ValidationErrors aggregates multiple ValidationError items into a single error.
+type ValidationErrors []ValidationError
+
+func (errs ValidationErrors) Error() string {
+	if len(errs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, e := range errs {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(e.Error())
+	}
+	return b.String()
+}
+
+// AllRooms returns the set of all declared rooms across every floor.
+func (c *ValidatedConfig) AllRooms() map[int]bool {
+	total := 0
+	for _, f := range c.Floors {
+		total += len(f.Rooms)
+	}
+	out := make(map[int]bool, total)
+	for _, f := range c.Floors {
+		for _, r := range f.Rooms {
+			out[r] = true
+		}
+	}
+	return out
+}
+
+// PoolRooms returns the sorted list of assignable rooms on the given floor
+// (excluding FacilityRooms, VacantRooms, and all FixedRoles rooms).
+func (c *ValidatedConfig) PoolRooms(floor int) []int {
+	var floorRooms []int
+	for _, f := range c.Floors {
+		if f.Floor == floor {
+			floorRooms = f.Rooms
+			break
+		}
+	}
+	if len(floorRooms) == 0 {
+		return nil
+	}
+
+	excluded := make(map[int]bool, len(c.FacilityRooms)+len(c.VacantRooms))
+	for _, r := range c.FacilityRooms {
+		excluded[r] = true
+	}
+	for _, r := range c.VacantRooms {
+		excluded[r] = true
+	}
+	for _, role := range c.FixedRoles {
+		for _, r := range role.Rooms {
+			excluded[r] = true
+		}
+	}
+
+	pool := make([]int, 0, len(floorRooms))
+	for _, r := range floorRooms {
+		if !excluded[r] {
+			pool = append(pool, r)
+		}
+	}
+	return pool
+}

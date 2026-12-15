@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Go vet (Linux)
+        run: go vet ./...
+
+      - name: Go vet (Windows amd64)
+        run: GOOS=windows GOARCH=amd64 go vet ./...
+
+      - name: Run full test suite with race detector
+        run: go test -race ./...
+
+      - name: Run internal coverage gate
+        run: |
+          go test -race -coverprofile=coverage.out -coverpkg=./internal/... ./internal/...
+          awk '
+            NR == 1 { next }
+            {
+              key = $1
+              stmts[key] = $2 + 0
+              if (($3 + 0) > 0) {
+                hit[key] = 1
+              }
+            }
+            END {
+              for (key in stmts) {
+                split(key, parts, "/")
+                pkg = parts[1] "/" parts[2] "/" parts[3]
+                pkg_total[pkg] += stmts[key]
+                all_total += stmts[key]
+                if (hit[key]) {
+                  pkg_cov[pkg] += stmts[key]
+                  all_cov += stmts[key]
+                }
+              }
+              fail = 0
+              req["assign.table/internal/config"] = 90.0
+              req["assign.table/internal/solver"] = 90.0
+              req["assign.table/internal/history"] = 90.0
+              req["assign.table/internal/pdf"] = 80.0
+              for (pkg in req) {
+                pct = (pkg_total[pkg] > 0) ? (100.0 * pkg_cov[pkg] / pkg_total[pkg]) : 0.0
+                printf "%s: %.2f%% (required >= %.1f%%)\n", pkg, pct, req[pkg]
+                if (pct + 1e-9 < req[pkg]) {
+                  fail = 1
+                }
+              }
+              all_pct = (all_total > 0) ? (100.0 * all_cov / all_total) : 0.0
+              printf "overall internal/...: %.2f%% (required >= 80.0%%)\n", all_pct
+              if (all_pct + 1e-9 < 80.0) {
+                fail = 1
+              }
+              exit fail
+            }
+          ' coverage.out
+
+      - name: Fuzz ParseRoomSpec (5s)
+        run: go test -fuzz=^FuzzParseRoomSpec$ -fuzztime=5s ./internal/config
+
+      - name: Fuzz LoadConfig (5s)
+        run: go test -fuzz=^FuzzLoadConfig$ -fuzztime=5s ./internal/config
+
+      - name: Cross-compile Windows binary
+        run: CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o assign-table.exe ./cmd/assign-table
