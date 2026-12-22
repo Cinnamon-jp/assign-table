@@ -106,16 +106,9 @@ func VerifyAssignment(cfg *config.ValidatedConfig, res *AssignmentResult) error 
 		return fmt.Errorf("Gate A: cfg または result が nil です")
 	}
 
-	excluded := make(map[int]bool, len(cfg.FacilityRooms)+len(cfg.VacantRooms))
-	for _, r := range cfg.FacilityRooms {
-		excluded[r] = true
-	}
-	for _, r := range cfg.VacantRooms {
-		excluded[r] = true
-	}
-	for r := range excluded {
+	for r := range cfg.AllExcludedRooms() {
 		if task, ok := res.RoomTasks[r]; ok {
-			return fmt.Errorf("Gate A: 施設・空室 %d にタスク %q が割り当てられています", r, task)
+			return fmt.Errorf("Gate A: 施設・空室・一時除外の部屋 %d にタスク %q が割り当てられています", r, task)
 		}
 	}
 

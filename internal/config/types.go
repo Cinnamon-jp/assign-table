@@ -7,11 +7,20 @@ import (
 
 // ValidatedConfig represents a fully validated, deterministic dormitory configuration.
 type ValidatedConfig struct {
-	Title         string
-	Floors        []FloorConfig
-	FixedRoles    []FixedRole
-	FacilityRooms []int
-	VacantRooms   []int
+	Title                string
+	Floors               []FloorConfig
+	FixedRoles           []FixedRole
+	FacilityRooms        []int
+	VacantRooms          []int
+	ExcludedRooms        []int
+	OverriddenFixedRoles []OverriddenFixedRole
+}
+
+// OverriddenFixedRole records rooms from a fixed_roles entry that were temporarily
+// excluded via excluded_rooms.
+type OverriddenFixedRole struct {
+	RoleName string
+	Rooms    []int
 }
 
 // FloorConfig holds sorted room numbers and YAML-ordered task quotas for one floor.
@@ -91,8 +100,24 @@ func (c *ValidatedConfig) AllRooms() map[int]bool {
 	return out
 }
 
+// AllExcludedRooms returns a fresh set containing the union of FacilityRooms,
+// VacantRooms, and ExcludedRooms, safe for caller mutation.
+func (c *ValidatedConfig) AllExcludedRooms() map[int]bool {
+	out := make(map[int]bool, len(c.FacilityRooms)+len(c.VacantRooms)+len(c.ExcludedRooms))
+	for _, r := range c.FacilityRooms {
+		out[r] = true
+	}
+	for _, r := range c.VacantRooms {
+		out[r] = true
+	}
+	for _, r := range c.ExcludedRooms {
+		out[r] = true
+	}
+	return out
+}
+
 // PoolRooms returns the sorted list of assignable rooms on the given floor
-// (excluding FacilityRooms, VacantRooms, and all FixedRoles rooms).
+// (excluding FacilityRooms, VacantRooms, ExcludedRooms, and all effective FixedRoles rooms).
 func (c *ValidatedConfig) PoolRooms(floor int) []int {
 	var floorRooms []int
 	for _, f := range c.Floors {
@@ -105,13 +130,7 @@ func (c *ValidatedConfig) PoolRooms(floor int) []int {
 		return nil
 	}
 
-	excluded := make(map[int]bool, len(c.FacilityRooms)+len(c.VacantRooms))
-	for _, r := range c.FacilityRooms {
-		excluded[r] = true
-	}
-	for _, r := range c.VacantRooms {
-		excluded[r] = true
-	}
+	excluded := c.AllExcludedRooms()
 	for _, role := range c.FixedRoles {
 		for _, r := range role.Rooms {
 			excluded[r] = true

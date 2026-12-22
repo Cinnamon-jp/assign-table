@@ -259,3 +259,201 @@ floor_tasks:
 		}
 	})
 }
+
+func TestE2EExcludedRoomsWarningsAndSummaries(t *testing.T) {
+	now := func() time.Time { return time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC) }
+
+	t.Run("active_exclusion_zero_overrides_no_history", func(t *testing.T) {
+		dir := t.TempDir()
+		yamlText := `
+title: "除外0上書き"
+floors:
+  1: [101, 102, 103]
+excluded_rooms: [103]
+fixed_roles:
+  寮長: [101]
+floor_tasks:
+  1:
+    掃除: 1
+`
+		if err := os.WriteFile(filepath.Join(dir, "input.yaml"), []byte(yamlText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		if code := RunValidate(dir, &stdout, &stderr); code != 0 {
+			t.Fatalf("validate code=%d stderr=%s", code, stderr.String())
+		}
+		errOut := stderr.String()
+		if !strings.Contains(errOut, "警告: excluded_rooms（一時的な除外用）に 1 室が設定されています: 103") {
+			t.Fatalf("missing active-exclusion warning:\n%s", errOut)
+		}
+		if !strings.Contains(errOut, "excluded_rooms を空に戻してください") {
+			t.Fatalf("missing clear reminder:\n%s", errOut)
+		}
+		if strings.Contains(errOut, "上書きされています") {
+			t.Fatalf("unexpected override sub-list:\n%s", errOut)
+		}
+		if !strings.Contains(stdout.String(), "階数: 1 階 / 総部屋数: 3 室 / 施設: 0 室 / 空室: 0 室 / 一時除外: 1 室 / 固定役職: 1 室（1 役職） / 通常割当対象: 1 室") {
+			t.Fatalf("unexpected reconciled validate stdout:\n%s", stdout.String())
+		}
+	})
+
+	t.Run("partial_and_zero_remaining_overrides_declaration_order_and_summary", func(t *testing.T) {
+		dir := t.TempDir()
+		yamlText := `
+title: "役職上書き"
+floors:
+  1: ["101..106"]
+facilities: [106]
+excluded_rooms: [102, 103, 104, 105]
+fixed_roles:
+  役職B: [103, 101]
+  役職A: [102]
+floor_tasks:
+  1:
+    掃除: 0
+`
+		if err := os.WriteFile(filepath.Join(dir, "input.yaml"), []byte(yamlText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		seed := int64(5)
+		if code := RunGenerate(dir, &seed, now, &stdout, &stderr); code != 0 {
+			t.Fatalf("generate code=%d stderr=%s", code, stderr.String())
+		}
+		wantErr := "警告: excluded_rooms（一時的な除外用）に 4 室が設定されています: 102, 103, 104, 105\n" +
+			"  ※ 一時期間（学級閉鎖など）が終わったら excluded_rooms を空に戻してください。\n" +
+			"  ※ 以下の固定役職（fixed_roles）の部屋が一時除外で上書きされています:\n" +
+			"    - 役職B: 103（有効 1 室）\n" +
+			"    - 役職A: 102（有効 0 室・逆引きシート省略）\n"
+		if stderr.String() != wantErr {
+			t.Fatalf("stderr mismatch:\ngot:\n%q\nwant:\n%q", stderr.String(), wantErr)
+		}
+		if !strings.Contains(stdout.String(), "階数: 1 階 / 総部屋数: 6 室 / 施設: 1 室 / 空室: 0 室 / 一時除外: 4 室 / 固定役職: 1 室（2 役職、うち有効 0 室: 1 役職） / 通常割当対象: 0 室") {
+			t.Fatalf("unexpected generate reconciled stdout:\n%s", stdout.String())
+		}
+	})
+
+	t.Run("separator_with_drift_and_carry_over_round", func(t *testing.T) {
+		dir := t.TempDir()
+		yaml1 := `
+title: "第1回"
+floors:
+  1: [101, 102, 103]
+fixed_roles:
+  寮長: [101]
+floor_tasks:
+  1:
+    掃除: 2
+`
+		if err := os.WriteFile(filepath.Join(dir, "input.yaml"), []byte(yaml1), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		seed := int64(1)
+		if code := RunGenerate(dir, &seed, now, &stdout, &stderr); code != 0 {
+			t.Fatalf("run 1 failed: %s", stderr.String())
+		}
+		// 6-key generate stdout must not contain 一時除外.
+		if strings.Contains(stdout.String(), "一時除外") {
+			t.Fatalf("6-key generate stdout unexpectedly contains 一時除外:\n%s", stdout.String())
+		}
+		// 6-key validate stdout contains 一時除外: 0 室 and 通常割当対象.
+		stdout.Reset()
+		stderr.Reset()
+		if code := RunValidate(dir, &stdout, &stderr); code != 0 {
+			t.Fatalf("6-key validate failed: %s", stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "一時除外: 0 室") || !strings.Contains(stdout.String(), "通常割当対象: 2 室") {
+			t.Fatalf("6-key validate stdout missing reconciled fields:\n%s", stdout.String())
+		}
+
+		// Round 2: exclude 101 (寮長) and 103 -> both active-exclusion and DetectDrift fire.
+		yaml2 := `
+title: "第2回"
+floors:
+  1: [101, 102, 103]
+excluded_rooms: [101, 103]
+fixed_roles:
+  寮長: [101]
+floor_tasks:
+  1:
+    掃除: 1
+`
+		if err := os.WriteFile(filepath.Join(dir, "input.yaml"), []byte(yaml2), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := RunGenerate(dir, &seed, now, &stdout, &stderr); code != 0 {
+			t.Fatalf("run 2 failed: %s", stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "\n\n警告: 前回の履歴") {
+			t.Fatalf("expected blank line separator before drift warning, got:\n%q", stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "寮長: 101（有効 0 室・逆引きシート省略）") {
+			t.Fatalf("missing zero-remaining override line:\n%s", stderr.String())
+		}
+
+		// Round 3: unchanged carry-over -> 0 drift warnings, active-exclusion warning still printed.
+		stdout.Reset()
+		stderr.Reset()
+		if code := RunGenerate(dir, &seed, now, &stdout, &stderr); code != 0 {
+			t.Fatalf("run 3 failed: %s", stderr.String())
+		}
+		if strings.Contains(stderr.String(), "警告: 前回の履歴") {
+			t.Fatalf("unexpected drift warning on carry-over:\n%s", stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "警告: excluded_rooms（一時的な除外用）に 2 室が設定されています: 101, 103") {
+			t.Fatalf("expected active-exclusion warning on carry-over:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("warnings_suppressed_on_stage1_or_history_error", func(t *testing.T) {
+		dir := t.TempDir()
+		badYAML := `
+title: "不足"
+floors:
+  1: [101, 102]
+excluded_rooms: [101]
+floor_tasks:
+  1:
+    掃除: 2
+`
+		if err := os.WriteFile(filepath.Join(dir, "input.yaml"), []byte(badYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		if code := RunValidate(dir, &stdout, &stderr); code != 1 {
+			t.Fatalf("stage 1 error code=%d, want 1", code)
+		}
+		if strings.Contains(stderr.String(), "警告: excluded_rooms") {
+			t.Fatalf("active-exclusion warning must be skipped on stage 1 error:\n%s", stderr.String())
+		}
+
+		// Valid config with excluded_rooms, corrupt history.json -> exit 1, no active-exclusion warning.
+		goodYAML := `
+title: "ok"
+floors:
+  1: [101, 102]
+excluded_rooms: [101]
+floor_tasks:
+  1:
+    掃除: 1
+`
+		if err := os.WriteFile(filepath.Join(dir, "input.yaml"), []byte(goodYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "history.json"), []byte("{bad"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := RunGenerate(dir, nil, now, &stdout, &stderr); code != 1 {
+			t.Fatalf("corrupt history error code=%d, want 1", code)
+		}
+		if strings.Contains(stderr.String(), "警告: excluded_rooms") {
+			t.Fatalf("active-exclusion warning must be skipped on history load error:\n%s", stderr.String())
+		}
+	})
+}

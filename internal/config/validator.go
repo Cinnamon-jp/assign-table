@@ -71,7 +71,9 @@ func validateParsed(p *parsedInput, errs *ValidationErrors) (*ValidatedConfig, V
 	}
 	sort.Ints(floorNumbers)
 
-	// Validate facilities, vacant_rooms, and fixed_roles membership & pairwise disjointness.
+	// Validate facilities, vacant_rooms, excluded_rooms, and fixed_roles membership & disjointness.
+	hasPartitionErr := make(map[int]bool)
+
 	seenFac := make(map[int]bool, len(p.facilities))
 	facRooms := make([]int, 0, len(p.facilities))
 	for _, entry := range p.facilities {
@@ -121,6 +123,7 @@ func validateParsed(p *parsedInput, errs *ValidationErrors) (*ValidatedConfig, V
 			continue
 		}
 		if seenFac[entry.room] {
+			hasPartitionErr[entry.room/100] = true
 			*errs = append(*errs, ValidationError{
 				Path:    entry.path,
 				Line:    entry.line,
@@ -133,13 +136,63 @@ func validateParsed(p *parsedInput, errs *ValidationErrors) (*ValidatedConfig, V
 	}
 	sort.Ints(vacRooms)
 
+	seenExcl := make(map[int]bool, len(p.excluded))
+	validExcl := make(map[int]bool, len(p.excluded))
+	var exclRooms []int
+	for _, entry := range p.excluded {
+		if seenExcl[entry.room] {
+			*errs = append(*errs, ValidationError{
+				Path:    entry.path,
+				Line:    entry.line,
+				Col:     entry.col,
+				Message: fmt.Sprintf("excluded_rooms に部屋番号 %d が重複しています。", entry.room),
+			})
+			continue
+		}
+		seenExcl[entry.room] = true
+		if _, ok := allRooms[entry.room]; !ok && p.hasFloors {
+			*errs = append(*errs, ValidationError{
+				Path:    entry.path,
+				Line:    entry.line,
+				Col:     entry.col,
+				Message: fmt.Sprintf("excluded_rooms の部屋番号 %d は floors に存在しません。", entry.room),
+			})
+			continue
+		}
+		if seenFac[entry.room] {
+			hasPartitionErr[entry.room/100] = true
+			*errs = append(*errs, ValidationError{
+				Path:    entry.path,
+				Line:    entry.line,
+				Col:     entry.col,
+				Message: fmt.Sprintf("部屋番号 %d は facilities と excluded_rooms の両方に含まれています。", entry.room),
+			})
+			continue
+		}
+		if seenVac[entry.room] {
+			hasPartitionErr[entry.room/100] = true
+			*errs = append(*errs, ValidationError{
+				Path:    entry.path,
+				Line:    entry.line,
+				Col:     entry.col,
+				Message: fmt.Sprintf("部屋番号 %d は vacant_rooms と excluded_rooms の両方に含まれています。", entry.room),
+			})
+			continue
+		}
+		validExcl[entry.room] = true
+		exclRooms = append(exclRooms, entry.room)
+	}
+	sort.Ints(exclRooms)
+
 	roleAssigned := make(map[int]string)
 	roleNameSet := make(map[string]bool, len(p.fixedRoles))
 	fixedRoles := make([]FixedRole, 0, len(p.fixedRoles))
+	var overriddenFixedRoles []OverriddenFixedRole
 	for _, pr := range p.fixedRoles {
 		roleNameSet[pr.name] = true
 		seenInRole := make(map[int]bool, len(pr.rooms))
 		roleRooms := make([]int, 0, len(pr.rooms))
+		var overriddenRooms []int
 		for _, entry := range pr.rooms {
 			if seenInRole[entry.room] {
 				*errs = append(*errs, ValidationError{
@@ -161,6 +214,7 @@ func validateParsed(p *parsedInput, errs *ValidationErrors) (*ValidatedConfig, V
 				continue
 			}
 			if seenFac[entry.room] {
+				hasPartitionErr[entry.room/100] = true
 				*errs = append(*errs, ValidationError{
 					Path:    entry.path,
 					Line:    entry.line,
@@ -170,6 +224,7 @@ func validateParsed(p *parsedInput, errs *ValidationErrors) (*ValidatedConfig, V
 				continue
 			}
 			if seenVac[entry.room] {
+				hasPartitionErr[entry.room/100] = true
 				*errs = append(*errs, ValidationError{
 					Path:    entry.path,
 					Line:    entry.line,
@@ -179,6 +234,7 @@ func validateParsed(p *parsedInput, errs *ValidationErrors) (*ValidatedConfig, V
 				continue
 			}
 			if prevRole, exists := roleAssigned[entry.room]; exists {
+				hasPartitionErr[entry.room/100] = true
 				*errs = append(*errs, ValidationError{
 					Path:    entry.path,
 					Line:    entry.line,
@@ -188,13 +244,24 @@ func validateParsed(p *parsedInput, errs *ValidationErrors) (*ValidatedConfig, V
 				continue
 			}
 			roleAssigned[entry.room] = pr.name
-			roleRooms = append(roleRooms, entry.room)
+			if validExcl[entry.room] {
+				overriddenRooms = append(overriddenRooms, entry.room)
+			} else {
+				roleRooms = append(roleRooms, entry.room)
+			}
 		}
 		sort.Ints(roleRooms)
 		fixedRoles = append(fixedRoles, FixedRole{
 			Name:  pr.name,
 			Rooms: roleRooms,
 		})
+		if len(overriddenRooms) > 0 {
+			sort.Ints(overriddenRooms)
+			overriddenFixedRoles = append(overriddenFixedRoles, OverriddenFixedRole{
+				RoleName: pr.name,
+				Rooms:    overriddenRooms,
+			})
+		}
 	}
 
 	// Map floor_tasks by floor number and validate floor existence & role-name disjointness.
@@ -223,14 +290,41 @@ func validateParsed(p *parsedInput, errs *ValidationErrors) (*ValidatedConfig, V
 
 	// Build temporary ValidatedConfig to compute PoolRooms per floor, then validate quotas.
 	cfg := &ValidatedConfig{
-		Title:         p.title,
-		Floors:        make([]FloorConfig, 0, len(floorNumbers)),
-		FixedRoles:    fixedRoles,
-		FacilityRooms: facRooms,
-		VacantRooms:   vacRooms,
+		Title:                p.title,
+		Floors:               make([]FloorConfig, 0, len(floorNumbers)),
+		FixedRoles:           fixedRoles,
+		FacilityRooms:        facRooms,
+		VacantRooms:          vacRooms,
+		ExcludedRooms:        exclRooms,
+		OverriddenFixedRoles: overriddenFixedRoles,
 	}
 	for _, fNum := range floorNumbers {
 		cfg.Floors = append(cfg.Floors, *floorMap[fNum])
+	}
+
+	facByFloor := make(map[int]int)
+	for _, r := range facRooms {
+		facByFloor[r/100]++
+	}
+	vacByFloor := make(map[int]int)
+	for _, r := range vacRooms {
+		vacByFloor[r/100]++
+	}
+	exclByFloor := make(map[int]int)
+	for _, r := range exclRooms {
+		exclByFloor[r/100]++
+	}
+	exclFixByFloor := make(map[int]int)
+	for _, ov := range overriddenFixedRoles {
+		for _, r := range ov.Rooms {
+			exclFixByFloor[r/100]++
+		}
+	}
+	fixedEffByFloor := make(map[int]int)
+	for _, role := range fixedRoles {
+		for _, r := range role.Rooms {
+			fixedEffByFloor[r/100]++
+		}
 	}
 
 	for i := range cfg.Floors {
@@ -274,11 +368,17 @@ func validateParsed(p *parsedInput, errs *ValidationErrors) (*ValidatedConfig, V
 		if autoIdx >= 0 {
 			autoCount := len(pool) - explicitSum
 			if autoCount < 0 {
+				msg := fmt.Sprintf("%d階の明示指定タスクの合計（%d人）が割り当て可能部屋数（%d室）を超えています（%d人不足）。", fc.Floor, explicitSum, len(pool), explicitSum-len(pool))
+				if !hasPartitionErr[fc.Floor] {
+					exclFix := exclFixByFloor[fc.Floor]
+					exclReg := exclByFloor[fc.Floor] - exclFix
+					msg += formatFloorBreakdown(len(fc.Rooms), facByFloor[fc.Floor], vacByFloor[fc.Floor], exclReg, exclFix, fixedEffByFloor[fc.Floor], len(pool))
+				}
 				*errs = append(*errs, ValidationError{
 					Path:    fmt.Sprintf("floor_tasks.%d", fc.Floor),
 					Line:    pft.line,
 					Col:     pft.col,
-					Message: fmt.Sprintf("%d階の固定タスク人数合計（%d人）が割り当て可能部屋数（%d室）を超えています。", fc.Floor, explicitSum, len(pool)),
+					Message: msg,
 				})
 				continue
 			}
@@ -297,11 +397,22 @@ func validateParsed(p *parsedInput, errs *ValidationErrors) (*ValidatedConfig, V
 			fc.Tasks = quotas
 		} else {
 			if explicitSum != len(pool) {
+				var msg string
+				if explicitSum > len(pool) {
+					msg = fmt.Sprintf("%d階のタスク人数合計（%d人）が割り当て可能部屋数（%d室）と一致しません（%d人不足）。", fc.Floor, explicitSum, len(pool), explicitSum-len(pool))
+				} else {
+					msg = fmt.Sprintf("%d階のタスク人数合計（%d人）が割り当て可能部屋数（%d室）と一致しません（%d人余剰）。", fc.Floor, explicitSum, len(pool), len(pool)-explicitSum)
+				}
+				if !hasPartitionErr[fc.Floor] {
+					exclFix := exclFixByFloor[fc.Floor]
+					exclReg := exclByFloor[fc.Floor] - exclFix
+					msg += formatFloorBreakdown(len(fc.Rooms), facByFloor[fc.Floor], vacByFloor[fc.Floor], exclReg, exclFix, fixedEffByFloor[fc.Floor], len(pool))
+				}
 				*errs = append(*errs, ValidationError{
 					Path:    fmt.Sprintf("floor_tasks.%d", fc.Floor),
 					Line:    pft.line,
 					Col:     pft.col,
-					Message: fmt.Sprintf("%d階のタスク人数合計（%d人）が割り当て可能部屋数（%d室）と一致しません。", fc.Floor, explicitSum, len(pool)),
+					Message: msg,
 				})
 				continue
 			}
@@ -321,6 +432,15 @@ func validateParsed(p *parsedInput, errs *ValidationErrors) (*ValidatedConfig, V
 		return nil, *errs
 	}
 	return cfg, nil
+}
+
+func formatFloorBreakdown(total, fac, vac, exclReg, exclFix, fixedEff, pool int) string {
+	if exclReg+exclFix > 0 {
+		return fmt.Sprintf("（総部屋数 %d室 = 施設 %d + 空室 %d + 一時除外 %d（通常対象から %d、固定役職上書き %d）+ 固定役職 %d + 通常割当対象 %d）",
+			total, fac, vac, exclReg+exclFix, exclReg, exclFix, fixedEff, pool)
+	}
+	return fmt.Sprintf("（総部屋数 %d室 = 施設 %d + 空室 %d + 一時除外 0 + 固定役職 %d + 通常割当対象 %d）",
+		total, fac, vac, fixedEff, pool)
 }
 
 func formatRoomList(rooms []int) string {

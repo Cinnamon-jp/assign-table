@@ -31,6 +31,12 @@ func TestLoadValidFixtures(t *testing.T) {
 		if len(cfg.FixedRoles) != 6 {
 			t.Fatalf("%s: got %d fixed roles, want 6", rel, len(cfg.FixedRoles))
 		}
+		if len(cfg.ExcludedRooms) != 0 {
+			t.Fatalf("%s: got %d excluded rooms, want 0", rel, len(cfg.ExcludedRooms))
+		}
+		if len(cfg.OverriddenFixedRoles) != 0 {
+			t.Fatalf("%s: got %d overridden fixed roles, want 0", rel, len(cfg.OverriddenFixedRoles))
+		}
 		all := cfg.AllRooms()
 		if len(all) != 9*49 {
 			t.Fatalf("%s: got %d total rooms, want %d", rel, len(all), 9*49)
@@ -143,6 +149,139 @@ floor_tasks:
 `
 		if _, err := LoadBytes([]byte(yamlText)); err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("excluded_rooms_omitted_null_empty", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			extra string
+		}{
+			{"omitted", ""},
+			{"null", "excluded_rooms: null\n"},
+			{"empty", "excluded_rooms: []\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := "title: \"t\"\nfloors:\n  1: [101, 102]\n" + tc.extra + "floor_tasks:\n  1:\n    t: 2\n"
+				cfg, err := LoadBytes([]byte(raw))
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if cfg.ExcludedRooms != nil {
+					t.Fatalf("ExcludedRooms = %v, want nil", cfg.ExcludedRooms)
+				}
+				if len(cfg.OverriddenFixedRoles) != 0 {
+					t.Fatalf("OverriddenFixedRoles = %+v, want empty", cfg.OverriddenFixedRoles)
+				}
+			})
+		}
+	})
+
+	t.Run("excluded_rooms_integers_ranges_and_overrides_order", func(t *testing.T) {
+		yamlText := `
+title: "除外テスト"
+floors:
+  1: ["101..107"]
+  2: ["201..203"]
+facilities: [106]
+vacant_rooms: [203]
+excluded_rooms:
+  - 202
+  - "103..105"
+  - 101
+fixed_roles:
+  役職B: [202, 201]
+  役職A: [104, 103]
+  役職C: [102]
+floor_tasks:
+  1:
+    掃除: 1
+  2:
+    掃除: 0
+`
+		cfg, err := LoadBytes([]byte(yamlText))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		wantExcl := []int{101, 103, 104, 105, 202}
+		if len(cfg.ExcludedRooms) != len(wantExcl) {
+			t.Fatalf("ExcludedRooms = %v, want %v", cfg.ExcludedRooms, wantExcl)
+		}
+		for i := range wantExcl {
+			if cfg.ExcludedRooms[i] != wantExcl[i] {
+				t.Fatalf("ExcludedRooms[%d] = %d, want %d", i, cfg.ExcludedRooms[i], wantExcl[i])
+			}
+		}
+		// OverriddenFixedRoles preserves fixed_roles YAML declaration order (役職B then 役職A),
+		// and each Rooms slice is sorted ascending.
+		if len(cfg.OverriddenFixedRoles) != 2 {
+			t.Fatalf("OverriddenFixedRoles = %+v, want 2 entries", cfg.OverriddenFixedRoles)
+		}
+		if cfg.OverriddenFixedRoles[0].RoleName != "役職B" || len(cfg.OverriddenFixedRoles[0].Rooms) != 1 || cfg.OverriddenFixedRoles[0].Rooms[0] != 202 {
+			t.Fatalf("OverriddenFixedRoles[0] = %+v", cfg.OverriddenFixedRoles[0])
+		}
+		if cfg.OverriddenFixedRoles[1].RoleName != "役職A" || len(cfg.OverriddenFixedRoles[1].Rooms) != 2 || cfg.OverriddenFixedRoles[1].Rooms[0] != 103 || cfg.OverriddenFixedRoles[1].Rooms[1] != 104 {
+			t.Fatalf("OverriddenFixedRoles[1] = %+v", cfg.OverriddenFixedRoles[1])
+		}
+		// Empty FixedRole struct retained for 役職A.
+		if len(cfg.FixedRoles) != 3 || cfg.FixedRoles[1].Name != "役職A" || len(cfg.FixedRoles[1].Rooms) != 0 {
+			t.Fatalf("FixedRoles = %+v", cfg.FixedRoles)
+		}
+		// AllExcludedRooms returns a fresh copy safe for caller mutation.
+		ex1 := cfg.AllExcludedRooms()
+		ex1[999] = true
+		delete(ex1, 101)
+		ex2 := cfg.AllExcludedRooms()
+		if ex2[999] || !ex2[101] || !ex2[106] || !ex2[203] || !ex2[202] {
+			t.Fatalf("AllExcludedRooms not isolated or incomplete: %v", ex2)
+		}
+		// Partition completeness: AllRooms == fac ⊔ vac ⊔ excl ⊔ effective fixed ⊔ ⋃ pool(F).
+		seen := make(map[int]string)
+		add := func(label string, rooms []int) {
+			for _, r := range rooms {
+				if prev, dup := seen[r]; dup {
+					t.Fatalf("room %d in both %s and %s", r, prev, label)
+				}
+				seen[r] = label
+			}
+		}
+		add("fac", cfg.FacilityRooms)
+		add("vac", cfg.VacantRooms)
+		add("excl", cfg.ExcludedRooms)
+		for _, role := range cfg.FixedRoles {
+			add("fixed:"+role.Name, role.Rooms)
+		}
+		for _, fc := range cfg.Floors {
+			add("pool", cfg.PoolRooms(fc.Floor))
+		}
+		all := cfg.AllRooms()
+		if len(seen) != len(all) {
+			t.Fatalf("partition size = %d, want %d", len(seen), len(all))
+		}
+		for r := range all {
+			if _, ok := seen[r]; !ok {
+				t.Fatalf("room %d missing from partition", r)
+			}
+		}
+	})
+
+	t.Run("whole_floor_excluded_omitted_floor_tasks", func(t *testing.T) {
+		yamlText := `
+title: "全室一時除外"
+floors:
+  1: [101, 102]
+  2: [201, 202]
+excluded_rooms: ["101..102"]
+floor_tasks:
+  2:
+    掃除: 2
+`
+		cfg, err := LoadBytes([]byte(yamlText))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(cfg.PoolRooms(1)) != 0 {
+			t.Fatalf("floor 1 pool = %v, want empty", cfg.PoolRooms(1))
 		}
 	})
 }
@@ -438,6 +577,91 @@ func TestLoadNegativeCases(t *testing.T) {
 			raw:  []byte("title: \"a\"\nfloors:\n  1: [101]\nfloor_tasks:\n  \"1\":\n    t: 1\n"),
 			want: "階キー",
 		},
+		{
+			name: "excluded_rooms_duplicate",
+			raw:  []byte("title: \"a\"\nfloors:\n  1: [101, 102]\nexcluded_rooms: [101, 101]\nfloor_tasks:\n  1:\n    t: 1\n"),
+			want: "excluded_rooms に部屋番号 101 が重複しています。",
+		},
+		{
+			name: "excluded_rooms_missing_from_floors",
+			raw:  []byte("title: \"a\"\nfloors:\n  1: [101]\nexcluded_rooms: [199]\nfloor_tasks:\n  1:\n    t: 1\n"),
+			want: "excluded_rooms の部屋番号 199 は floors に存在しません。",
+		},
+		{
+			name: "excluded_rooms_non_sequence_map",
+			raw:  []byte("title: \"a\"\nfloors:\n  1: [101]\nexcluded_rooms: {}\nfloor_tasks:\n  1:\n    t: 1\n"),
+			want: "excluded_rooms は配列",
+		},
+		{
+			name: "excluded_rooms_non_sequence_scalar",
+			raw:  []byte("title: \"a\"\nfloors:\n  1: [101]\nexcluded_rooms: bad\nfloor_tasks:\n  1:\n    t: 1\n"),
+			want: "excluded_rooms は配列",
+		},
+		{
+			name: "excluded_rooms_overlap_facilities",
+			raw:  []byte("title: \"a\"\nfloors:\n  1: [101, 102]\nfacilities: [101]\nexcluded_rooms: [101]\nfloor_tasks:\n  1:\n    t: 1\n"),
+			want: "部屋番号 101 は facilities と excluded_rooms の両方に含まれています。",
+		},
+		{
+			name: "excluded_rooms_overlap_vacant_rooms",
+			raw:  []byte("title: \"a\"\nfloors:\n  1: [101, 102]\nvacant_rooms: [102]\nexcluded_rooms: [102]\nfloor_tasks:\n  1:\n    t: 1\n"),
+			want: "部屋番号 102 は vacant_rooms と excluded_rooms の両方に含まれています。",
+		},
+		{
+			name: "excluded_rooms_range_overlap_facilities",
+			raw:  []byte("title: \"a\"\nfloors:\n  1: [\"101..104\"]\nfacilities: [102]\nexcluded_rooms: [\"101..103\"]\nfloor_tasks:\n  1:\n    t: auto\n"),
+			want: "部屋番号 102 は facilities と excluded_rooms の両方に含まれています。",
+		},
+		{
+			name: "excluded_rooms_range_overlap_vacant_rooms",
+			raw:  []byte("title: \"a\"\nfloors:\n  1: [\"101..104\"]\nvacant_rooms: [103]\nexcluded_rooms: [\"101..103\"]\nfloor_tasks:\n  1:\n    t: auto\n"),
+			want: "部屋番号 103 は vacant_rooms と excluded_rooms の両方に含まれています。",
+		},
+		{
+			name: "excluded_rooms_overridden_role_still_blocks_task_name_collision",
+			raw:  []byte("title: \"a\"\nfloors:\n  1: [101, 102]\nexcluded_rooms: [101]\nfixed_roles:\n  寮長: [101]\nfloor_tasks:\n  1:\n    寮長: 1\n"),
+			want: "役職名と重複しています",
+		},
+		{
+			name: "excluded_rooms_does_not_mask_intra_role_duplicate",
+			raw:  []byte("title: \"a\"\nfloors:\n  1: [101, 102]\nexcluded_rooms: [101]\nfixed_roles:\n  r1: [101, 101]\nfloor_tasks:\n  1:\n    t: 1\n"),
+			want: "fixed_roles.r1 に部屋番号 101 が重複しています。",
+		},
+		{
+			name: "excluded_rooms_does_not_mask_cross_role_duplicate",
+			raw:  []byte("title: \"a\"\nfloors:\n  1: [101, 102]\nexcluded_rooms: [101]\nfixed_roles:\n  r1: [101]\n  r2: [101]\nfloor_tasks:\n  1:\n    t: 1\n"),
+			want: "部屋番号 101 は fixed_roles.r1 と fixed_roles.r2 の両方に割り当てられています。",
+		},
+		{
+			name: "quota_auto_overflow_with_exclusions",
+			raw:  []byte("title: \"a\"\nfloors:\n  1: [\"101..106\"]\nfacilities: [101]\nvacant_rooms: [102]\nexcluded_rooms: [103, 104]\nfixed_roles:\n  r1: [104, 105]\nfloor_tasks:\n  1:\n    t1: 2\n    t2: auto\n"),
+			want: "1階の明示指定タスクの合計（2人）が割り当て可能部屋数（1室）を超えています（1人不足）。（総部屋数 6室 = 施設 1 + 空室 1 + 一時除外 2（通常対象から 1、固定役職上書き 1）+ 固定役職 1 + 通常割当対象 1）",
+		},
+		{
+			name: "quota_auto_overflow_without_exclusions",
+			raw:  []byte("title: \"a\"\nfloors:\n  1: [\"101..104\"]\nfacilities: [101]\nfixed_roles:\n  r1: [102]\nfloor_tasks:\n  1:\n    t1: 3\n    t2: auto\n"),
+			want: "1階の明示指定タスクの合計（3人）が割り当て可能部屋数（2室）を超えています（1人不足）。（総部屋数 4室 = 施設 1 + 空室 0 + 一時除外 0 + 固定役職 1 + 通常割当対象 2）",
+		},
+		{
+			name: "quota_no_auto_shortage_with_exclusions",
+			raw:  []byte("title: \"a\"\nfloors:\n  1: [\"101..105\"]\nexcluded_rooms: [101, 102]\nfixed_roles:\n  r1: [102, 103]\nfloor_tasks:\n  1:\n    t1: 3\n"),
+			want: "1階のタスク人数合計（3人）が割り当て可能部屋数（2室）と一致しません（1人不足）。（総部屋数 5室 = 施設 0 + 空室 0 + 一時除外 2（通常対象から 1、固定役職上書き 1）+ 固定役職 1 + 通常割当対象 2）",
+		},
+		{
+			name: "quota_no_auto_shortage_without_exclusions",
+			raw:  []byte("title: \"a\"\nfloors:\n  1: [101, 102]\nfloor_tasks:\n  1:\n    t1: 4\n"),
+			want: "1階のタスク人数合計（4人）が割り当て可能部屋数（2室）と一致しません（2人不足）。（総部屋数 2室 = 施設 0 + 空室 0 + 一時除外 0 + 固定役職 0 + 通常割当対象 2）",
+		},
+		{
+			name: "quota_no_auto_surplus_with_exclusions",
+			raw:  []byte("title: \"a\"\nfloors:\n  1: [\"101..105\"]\nexcluded_rooms: [101]\nfloor_tasks:\n  1:\n    t1: 2\n"),
+			want: "1階のタスク人数合計（2人）が割り当て可能部屋数（4室）と一致しません（2人余剰）。（総部屋数 5室 = 施設 0 + 空室 0 + 一時除外 1（通常対象から 1、固定役職上書き 0）+ 固定役職 0 + 通常割当対象 4）",
+		},
+		{
+			name: "quota_no_auto_surplus_without_exclusions",
+			raw:  []byte("title: \"a\"\nfloors:\n  1: [101, 102, 103]\nfloor_tasks:\n  1:\n    t1: 1\n"),
+			want: "1階のタスク人数合計（1人）が割り当て可能部屋数（3室）と一致しません（2人余剰）。（総部屋数 3室 = 施設 0 + 空室 0 + 一時除外 0 + 固定役職 0 + 通常割当対象 3）",
+		},
 	}
 
 	for _, tc := range cases {
@@ -451,6 +675,45 @@ func TestLoadNegativeCases(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExcludedRoomsAdditionalDiagnostics(t *testing.T) {
+	t.Run("missing_floors_does_not_emit_floor_membership_error_for_excluded_rooms", func(t *testing.T) {
+		_, err := LoadBytes([]byte("title: \"a\"\nexcluded_rooms: [101]\n"))
+		if err == nil {
+			t.Fatal("expected error for missing floors")
+		}
+		if strings.Contains(err.Error(), "excluded_rooms の部屋番号 101 は floors に存在しません") {
+			t.Fatalf("unexpected spurious floor-membership error: %s", err.Error())
+		}
+	})
+
+	t.Run("overlap_error_suppresses_breakdown_suffix_on_that_floor", func(t *testing.T) {
+		raw := []byte(`
+title: "a"
+floors:
+  1: [101, 102, 103]
+facilities: [101]
+excluded_rooms: [101]
+floor_tasks:
+  1:
+    t1: 1
+`)
+		_, err := LoadBytes(raw)
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "facilities と excluded_rooms") {
+			t.Fatalf("missing overlap error: %s", msg)
+		}
+		if !strings.Contains(msg, "1人余剰") {
+			t.Fatalf("missing quota error: %s", msg)
+		}
+		if strings.Contains(msg, "総部屋数") {
+			t.Fatalf("expected breakdown suffix to be suppressed on floor with partition error, got: %s", msg)
+		}
+	})
 }
 
 func TestValidationErrorFormatting(t *testing.T) {

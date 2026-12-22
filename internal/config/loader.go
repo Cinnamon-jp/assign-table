@@ -65,6 +65,7 @@ type parsedInput struct {
 	floors        []parsedFloor
 	facilities    []rawRoomEntry
 	vacants       []rawRoomEntry
+	excluded      []rawRoomEntry
 	fixedRoles    []parsedFixedRole
 	hasFloorTasks bool
 	floorTasks    []parsedFloorTasks
@@ -352,7 +353,7 @@ func parseDocument(root *yaml.Node) (*parsedInput, ValidationErrors) {
 		return out, errs
 	}
 
-	seenTop := make(map[string]bool, 6)
+	seenTop := make(map[string]bool, 7)
 	for i := 0; i+1 < len(root.Content); i += 2 {
 		kNode := root.Content[i]
 		vNode := root.Content[i+1]
@@ -393,6 +394,8 @@ func parseDocument(root *yaml.Node) (*parsedInput, ValidationErrors) {
 			out.facilities = parseRoomListSection(vNode, "facilities", &errs)
 		case "vacant_rooms":
 			out.vacants = parseRoomListSection(vNode, "vacant_rooms", &errs)
+		case "excluded_rooms":
+			out.excluded = parseRoomListSection(vNode, "excluded_rooms", &errs)
 		case "fixed_roles":
 			out.fixedRoles = parseFixedRolesSection(vNode, &errs)
 		case "floor_tasks":
@@ -403,7 +406,7 @@ func parseDocument(root *yaml.Node) (*parsedInput, ValidationErrors) {
 				Path:    key,
 				Line:    kNode.Line,
 				Col:     kNode.Column,
-				Message: fmt.Sprintf("未定義のキー %q です。使用できる最上位キーは title, floors, facilities, vacant_rooms, fixed_roles, floor_tasks のみです。", key),
+				Message: fmt.Sprintf("未定義のキー %q です。使用できる最上位キーは title, floors, facilities, vacant_rooms, excluded_rooms, fixed_roles, floor_tasks のみです。", key),
 			})
 		}
 	}

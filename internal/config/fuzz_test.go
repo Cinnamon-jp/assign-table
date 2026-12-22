@@ -35,6 +35,8 @@ func FuzzLoadConfig(f *testing.F) {
 	f.Add([]byte("title: \"test\"\nfloors:\n  1: [\"101..105\"]\nfloor_tasks:\n  1:\n    t: auto\n"))
 	f.Add([]byte("title: 123\nfloors: {}\n"))
 	f.Add([]byte("\xef\xbb\xbf---\n\tbad: 1\n"))
+	f.Add([]byte("title: \"test\"\nfloors:\n  1: [\"101..105\"]\nexcluded_rooms: [101, \"102..103\"]\nfixed_roles:\n  r1: [102]\nfloor_tasks:\n  1:\n    t: auto\n"))
+	f.Add([]byte("title: \"test\"\nfloors:\n  1: [101]\nexcluded_rooms: bad\nfloor_tasks:\n  1:\n    t: 1\n"))
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		cfg, err := LoadBytes(raw)
 		if err == nil && cfg == nil {

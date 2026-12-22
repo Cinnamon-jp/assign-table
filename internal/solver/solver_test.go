@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -186,6 +187,58 @@ floor_tasks:
 	badRes = &AssignmentResult{RoomTasks: map[int]string{101: "寮長", 102: "フロア", 199: "フロア"}}
 	if err := VerifyAssignment(cfg, badRes); err == nil {
 		t.Fatal("expected error for extra room")
+	}
+
+	// Excluded room assigned (Gate A)
+	exclCfg, err := config.LoadBytes([]byte(`
+title: "t"
+floors:
+  1: [101, 102, 103, 104]
+excluded_rooms: [103, 104]
+fixed_roles:
+  寮長: [101, 104]
+floor_tasks:
+  1:
+    フロア: 1
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resExcl, err := Solve(exclCfg, nil, 7)
+	if err != nil {
+		t.Fatalf("Solve with excluded_rooms failed: %v", err)
+	}
+	if _, ok := resExcl.RoomTasks[103]; ok {
+		t.Fatalf("excluded regular room 103 should not be assigned: %+v", resExcl.RoomTasks)
+	}
+	if _, ok := resExcl.RoomTasks[104]; ok {
+		t.Fatalf("excluded fixed-role room 104 should not be assigned: %+v", resExcl.RoomTasks)
+	}
+	if resExcl.RoomTasks[101] != "寮長" || resExcl.RoomTasks[102] != "フロア" {
+		t.Fatalf("unexpected assignments: %+v", resExcl.RoomTasks)
+	}
+	badExclRes := &AssignmentResult{RoomTasks: map[int]string{101: "寮長", 102: "フロア", 103: "フロア"}}
+	if err := VerifyAssignment(exclCfg, badExclRes); err == nil || !strings.Contains(err.Error(), "一時除外") {
+		t.Fatalf("expected Gate A error mentioning 一時除外, got %v", err)
+	}
+}
+
+func TestBuildCostMatrixReturningExcludedRoomLag2(t *testing.T) {
+	hist := &history.History{
+		SchemaVersion: 1,
+		WindowSize:    4,
+		NextRound:     3,
+		Rounds: []history.RoundRecord{
+			{Round: 1, Assignments: map[string]string{"101": "フロア", "102": "トイレ"}},
+			{Round: 2, Assignments: map[string]string{"102": "フロア"}}, // 101 temporarily excluded
+		},
+	}
+	cost := BuildCostMatrix([]int{101, 102}, []string{"フロア", "トイレ"}, hist)
+	if cost[0][0] != 10_000 {
+		t.Fatalf("cost for returning room 101 task フロア = %d, want 10000 (W(2))", cost[0][0])
+	}
+	if cost[0][1] != 0 {
+		t.Fatalf("cost for returning room 101 task トイレ = %d, want 0", cost[0][1])
 	}
 }
 

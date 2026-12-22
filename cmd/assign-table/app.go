@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"assign.table/internal/config"
@@ -43,7 +45,12 @@ func loadAndInspect(dir string, stderr io.Writer) (*config.ValidatedConfig, *his
 		return nil, nil, 1
 	}
 
+	printExcludedWarnings(stderr, cfg)
+
 	if warnings := history.DetectDrift(cfg, hist); len(warnings) > 0 {
+		if len(cfg.ExcludedRooms) > 0 {
+			fmt.Fprintln(stderr)
+		}
 		fmt.Fprintln(stderr, "警告: 前回の履歴（history.json）と現在の設定に差異があります:")
 		for _, w := range warnings {
 			fmt.Fprintf(stderr, "  - %s\n", w)
@@ -52,6 +59,59 @@ func loadAndInspect(dir string, stderr io.Writer) (*config.ValidatedConfig, *his
 	}
 
 	return cfg, hist, 0
+}
+
+func joinRooms(rooms []int) string {
+	parts := make([]string, len(rooms))
+	for i, r := range rooms {
+		parts[i] = strconv.Itoa(r)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func printExcludedWarnings(stderr io.Writer, cfg *config.ValidatedConfig) {
+	if len(cfg.ExcludedRooms) == 0 {
+		return
+	}
+	fmt.Fprintf(stderr, "警告: excluded_rooms（一時的な除外用）に %d 室が設定されています: %s\n",
+		len(cfg.ExcludedRooms), joinRooms(cfg.ExcludedRooms))
+	fmt.Fprintln(stderr, "  ※ 一時期間（学級閉鎖など）が終わったら excluded_rooms を空に戻してください。")
+	if len(cfg.OverriddenFixedRoles) > 0 {
+		remByRole := make(map[string]int, len(cfg.FixedRoles))
+		for _, role := range cfg.FixedRoles {
+			remByRole[role.Name] = len(role.Rooms)
+		}
+		fmt.Fprintln(stderr, "  ※ 以下の固定役職（fixed_roles）の部屋が一時除外で上書きされています:")
+		for _, ov := range cfg.OverriddenFixedRoles {
+			rem := remByRole[ov.RoleName]
+			if rem == 0 {
+				fmt.Fprintf(stderr, "    - %s: %s（有効 0 室・逆引きシート省略）\n", ov.RoleName, joinRooms(ov.Rooms))
+			} else {
+				fmt.Fprintf(stderr, "    - %s: %s（有効 %d 室）\n", ov.RoleName, joinRooms(ov.Rooms), rem)
+			}
+		}
+	}
+}
+
+func printRoomSummary(w io.Writer, cfg *config.ValidatedConfig) {
+	fixedCount := 0
+	zeroRoles := 0
+	for _, r := range cfg.FixedRoles {
+		fixedCount += len(r.Rooms)
+		if len(r.Rooms) == 0 {
+			zeroRoles++
+		}
+	}
+	poolCount := 0
+	for _, fc := range cfg.Floors {
+		poolCount += len(cfg.PoolRooms(fc.Floor))
+	}
+	roleSuffix := fmt.Sprintf("（%d 役職）", len(cfg.FixedRoles))
+	if zeroRoles > 0 {
+		roleSuffix = fmt.Sprintf("（%d 役職、うち有効 0 室: %d 役職）", len(cfg.FixedRoles), zeroRoles)
+	}
+	fmt.Fprintf(w, "階数: %d 階 / 総部屋数: %d 室 / 施設: %d 室 / 空室: %d 室 / 一時除外: %d 室 / 固定役職: %d 室%s / 通常割当対象: %d 室\n",
+		len(cfg.Floors), len(cfg.AllRooms()), len(cfg.FacilityRooms), len(cfg.VacantRooms), len(cfg.ExcludedRooms), fixedCount, roleSuffix, poolCount)
 }
 
 func printAutoSummary(w io.Writer, cfg *config.ValidatedConfig) {
@@ -75,15 +135,9 @@ func RunValidate(dir string, stdout, stderr io.Writer) int {
 		return code
 	}
 
-	fixedCount := 0
-	for _, r := range cfg.FixedRoles {
-		fixedCount += len(r.Rooms)
-	}
-
 	fmt.Fprintln(stdout, "設定ファイル（input.yaml）の検証に成功しました。")
 	fmt.Fprintf(stdout, "タイトル: %s\n", cfg.Title)
-	fmt.Fprintf(stdout, "階数: %d 階 / 総部屋数: %d 室 / 施設: %d 室 / 空室: %d 室 / 固定役職: %d 室（%d 役職）\n",
-		len(cfg.Floors), len(cfg.AllRooms()), len(cfg.FacilityRooms), len(cfg.VacantRooms), fixedCount, len(cfg.FixedRoles))
+	printRoomSummary(stdout, cfg)
 	fmt.Fprintln(stdout, "auto タスクの算出人数:")
 	printAutoSummary(stdout, cfg)
 	if len(hist.Rounds) == 0 {
@@ -142,6 +196,9 @@ func RunGenerate(dir string, seedOpt *int64, now func() time.Time, stdout, stder
 	fmt.Fprintln(stdout, "割り当て表の生成が完了しました。")
 	fmt.Fprintf(stdout, "各階ページ数: %d ページ / 逆引き対象階数: %d 階 / ラウンド: %d / シード: %d\n",
 		len(vm.FloorPages), len(vm.ReverseSections), nextHist.NextRound-1, res.Seed)
+	if len(cfg.ExcludedRooms) > 0 {
+		printRoomSummary(stdout, cfg)
+	}
 	fmt.Fprintln(stdout, "auto タスクの算出人数:")
 	printAutoSummary(stdout, cfg)
 	fmt.Fprintf(stdout, "出力ファイル: %s, %s\n", pdfPath, histPath)

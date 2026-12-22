@@ -152,6 +152,80 @@ func TestBuildViewModelOrderOmissionsAndGateB(t *testing.T) {
 	}
 }
 
+func TestBuildViewModelExcludedRoomsAndGateB(t *testing.T) {
+	t.Run("excluded_regular_and_overridden_fixed_blank_and_omitted_zero_role", func(t *testing.T) {
+		cfg, err := config.LoadBytes([]byte(`
+title: "除外PDF"
+floors:
+  1: [101, 102, 103]
+  2: [201, 202]
+excluded_rooms: [101, 102, 201, 202]
+fixed_roles:
+  寮長: [101]
+  残る役職: []
+floor_tasks:
+  1:
+    フロア: 1
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := solver.Solve(cfg, nil, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vm, err := BuildViewModel(cfg, res)
+		if err != nil {
+			t.Fatalf("BuildViewModel failed: %v", err)
+		}
+		if len(vm.FloorPages) != 2 {
+			t.Fatalf("FloorPages = %d, want 2", len(vm.FloorPages))
+		}
+		// Floor 1: 101 (overridden fixed) and 102 (excluded regular) blank; 103 = フロア.
+		f1Rows := vm.FloorPages[0].Columns[0].Rows
+		if f1Rows[0].Task != "" || f1Rows[1].Task != "" || f1Rows[2].Task != "フロア" {
+			t.Fatalf("unexpected floor 1 rows: %+v", f1Rows)
+		}
+		// Floor 2: fully excluded -> floor page still present with blank rows, omitted from ReverseSections.
+		f2Rows := vm.FloorPages[1].Columns[0].Rows
+		if len(f2Rows) != 2 || f2Rows[0].Task != "" || f2Rows[1].Task != "" {
+			t.Fatalf("unexpected floor 2 rows: %+v", f2Rows)
+		}
+		if len(vm.ReverseSections) != 1 || vm.ReverseSections[0].Floor != 1 {
+			t.Fatalf("ReverseSections = %+v, want only floor 1", vm.ReverseSections)
+		}
+		if len(vm.ReverseSections[0].Rows) != 1 || vm.ReverseSections[0].Rows[0].Task != "フロア" {
+			t.Fatalf("ReverseSections[0].Rows = %+v, want only フロア (0-room roles omitted)", vm.ReverseSections[0].Rows)
+		}
+	})
+
+	t.Run("all_floors_excluded_empty_reverse_sections_passes_gate_b", func(t *testing.T) {
+		cfg, err := config.LoadBytes([]byte(`
+title: "全階除外"
+floors:
+  1: [101, 102]
+  2: [201]
+excluded_rooms: ["101..102", 201]
+fixed_roles:
+  寮長: [201]
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := solver.Solve(cfg, nil, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vm, err := BuildViewModel(cfg, res)
+		if err != nil {
+			t.Fatalf("BuildViewModel failed: %v", err)
+		}
+		if len(vm.FloorPages) != 2 || len(vm.ReverseSections) != 0 {
+			t.Fatalf("got FloorPages=%d ReverseSections=%d, want 2 and 0", len(vm.FloorPages), len(vm.ReverseSections))
+		}
+	})
+}
+
 func makeSeq(start, end int) []int {
 	out := make([]int, 0, end-start+1)
 	for i := start; i <= end; i++ {

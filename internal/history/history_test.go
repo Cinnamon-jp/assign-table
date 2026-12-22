@@ -231,3 +231,103 @@ floor_tasks:
 		t.Fatalf("got %d warnings, want 4: %v", len(w), w)
 	}
 }
+
+func TestDetectDriftAndAppendWithExcludedRooms(t *testing.T) {
+	t.Run("zero_room_overridden_role_no_false_missing_or_role_change", func(t *testing.T) {
+		// Round 1 had 101 as sole 寮長 and 102 as 掃除.
+		prevHist := &History{
+			SchemaVersion: 1,
+			WindowSize:    4,
+			NextRound:     2,
+			Rounds: []RoundRecord{{
+				Round: 1,
+				Assignments: map[string]string{
+					"101": "寮長",
+					"102": "掃除",
+					"103": "掃除",
+				},
+			}},
+		}
+		// Now exclude 101 (寮長 reduced to 0 effective rooms) and 102 (regular).
+		cfg, err := config.LoadBytes([]byte(`
+title: "除外開始"
+floors:
+  1: [101, 102, 103]
+excluded_rooms: [101, 102]
+fixed_roles:
+  寮長: [101]
+floor_tasks:
+  1:
+    掃除: 1
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := DetectDrift(cfg, prevHist)
+		// Only Rule 1 removal for 101, 102; no false Rule 2 (missing 寮長) or Rule 3 (role change).
+		if len(got) != 1 || !strings.Contains(got[0], "101, 102") || !strings.Contains(got[0], "外れました") {
+			t.Fatalf("unexpected drift warnings on exclusion start: %v", got)
+		}
+
+		// Carry-over round with identical active room set -> 0 drift warnings.
+		carryHist := &History{
+			SchemaVersion: 1,
+			WindowSize:    4,
+			NextRound:     3,
+			Rounds: []RoundRecord{
+				prevHist.Rounds[0],
+				{
+					Round:       2,
+					Assignments: map[string]string{"103": "掃除"},
+				},
+			},
+		}
+		if w := DetectDrift(cfg, carryHist); len(w) != 0 {
+			t.Fatalf("expected 0 drift warnings on unchanged carry-over, got: %v", w)
+		}
+
+		// Return round: remove excluded_rooms -> Rule 1 addition for 101, 102; no Rule 3.
+		cfgReturn, err := config.LoadBytes([]byte(`
+title: "復帰"
+floors:
+  1: [101, 102, 103]
+fixed_roles:
+  寮長: [101]
+floor_tasks:
+  1:
+    掃除: 2
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		retWarnings := DetectDrift(cfgReturn, carryHist)
+		if len(retWarnings) != 1 || !strings.Contains(retWarnings[0], "101, 102") || !strings.Contains(retWarnings[0], "追加されました") {
+			t.Fatalf("unexpected drift warnings on return: %v", retWarnings)
+		}
+	})
+
+	t.Run("history_append_retains_omitted_room_until_window_expires", func(t *testing.T) {
+		now := func() time.Time { return time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC) }
+		h := &History{SchemaVersion: 1, WindowSize: 4, NextRound: 1}
+		// Round 1 includes room 101.
+		h = h.Append("r1", 1, map[int]string{101: "フロア", 102: "トイレ"}, now)
+		// Round 2 omits room 101 (excluded). At lag d=2 from round 3, room 101 is still retained.
+		h = h.Append("r2", 2, map[int]string{102: "フロア"}, now)
+		if len(h.Rounds) != 2 || h.Rounds[0].Assignments["101"] != "フロア" {
+			t.Fatalf("expected room 101 retained in round 1 for lag d=2, got: %+v", h.Rounds)
+		}
+		// Rounds 3, 4, 5 omit room 101 -> still 3 more rounds after round 2 (total 4 rounds after r1).
+		h = h.Append("r3", 3, map[int]string{102: "トイレ"}, now)
+		h = h.Append("r4", 4, map[int]string{102: "フロア"}, now)
+		if h.Rounds[0].Round != 1 || h.Rounds[0].Assignments["101"] != "フロア" {
+			t.Fatalf("expected round 1 retained at window size 4, got: %+v", h.Rounds)
+		}
+		// Round 5 evicts round 1; room 101 has aged out.
+		h = h.Append("r5", 5, map[int]string{102: "トイレ"}, now)
+		for _, rec := range h.Rounds {
+			if _, ok := rec.Assignments["101"]; ok {
+				t.Fatalf("expected room 101 aged out after 4 subsequent rounds, still in round %d", rec.Round)
+			}
+		}
+	})
+}
