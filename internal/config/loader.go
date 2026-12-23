@@ -73,29 +73,43 @@ type parsedInput struct {
 
 // LoadFile reads and validates a configuration file at path.
 func LoadFile(path string) (*ValidatedConfig, error) {
+	cfg, _, err := LoadFileWithSummary(path)
+	return cfg, err
+}
+
+// LoadFileWithSummary reads and validates a configuration file at path, returning
+// per-floor summaries whenever floors could be parsed (including on validation errors).
+func LoadFileWithSummary(path string) (*ValidatedConfig, []FloorSummary, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer f.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(f, MaxConfigBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return LoadBytes(raw)
+	return LoadBytesWithSummary(raw)
 }
 
 // LoadBytes parses and validates YAML configuration bytes.
 func LoadBytes(raw []byte) (*ValidatedConfig, error) {
+	cfg, _, err := LoadBytesWithSummary(raw)
+	return cfg, err
+}
+
+// LoadBytesWithSummary parses and validates YAML configuration bytes, returning
+// per-floor summaries whenever floors could be parsed (including on validation errors).
+func LoadBytesWithSummary(raw []byte) (*ValidatedConfig, []FloorSummary, error) {
 	if len(raw) > MaxConfigBytes {
-		return nil, ValidationErrors{{
+		return nil, nil, ValidationErrors{{
 			Message: "input.yaml のサイズが上限（1 MiB）を超えています。不要な記述やコメントを減らしてください。",
 		}}
 	}
 
 	if len(raw) >= 2 && ((raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == 0xFE && raw[1] == 0xFF)) {
-		return nil, ValidationErrors{{
+		return nil, nil, ValidationErrors{{
 			Line:    1,
 			Message: "文字コードが UTF-16 です。メモ帳などで「UTF-8」として保存し直してください。",
 		}}
@@ -104,33 +118,33 @@ func LoadBytes(raw []byte) (*ValidatedConfig, error) {
 	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 
 	if !utf8.Valid(raw) {
-		return nil, ValidationErrors{{
+		return nil, nil, ValidationErrors{{
 			Message: "文字コードが UTF-8 ではありません。メモ帳などで「UTF-8」として保存し直してください。",
 		}}
 	}
 
 	if strings.TrimSpace(string(raw)) == "" {
-		return nil, ValidationErrors{{
+		return nil, nil, ValidationErrors{{
 			Line:    1,
 			Message: "input.yaml が空です。設定内容を記述してください。",
 		}}
 	}
 
 	if indentErrs := checkLeadingWhitespace(string(raw)); len(indentErrs) > 0 {
-		return nil, indentErrs
+		return nil, nil, indentErrs
 	}
 
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	var doc yaml.Node
 	if err := dec.Decode(&doc); err != nil {
 		if errors.Is(err, io.EOF) {
-			return nil, ValidationErrors{{
+			return nil, nil, ValidationErrors{{
 				Line:    1,
 				Message: "input.yaml に有効な設定内容がありません。",
 			}}
 		}
 		line := extractYAMLErrorLine(err)
-		return nil, ValidationErrors{{
+		return nil, nil, ValidationErrors{{
 			Line:    line,
 			Message: fmt.Sprintf("YAML の構文エラーです。コロン（:）の後ろの半角スペースやインデントを確認してください。（詳細: %v）", err),
 		}}
@@ -142,14 +156,14 @@ func LoadBytes(raw []byte) (*ValidatedConfig, error) {
 		if err != nil && line == 0 {
 			line = extractYAMLErrorLine(err)
 		}
-		return nil, ValidationErrors{{
+		return nil, nil, ValidationErrors{{
 			Line:    line,
 			Message: "複数の YAML ドキュメント（---）は使用できません。1つの設定にまとめてください。",
 		}}
 	}
 
 	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
-		return nil, ValidationErrors{{
+		return nil, nil, ValidationErrors{{
 			Line:    1,
 			Message: "input.yaml に有効な設定内容がありません。",
 		}}
@@ -159,15 +173,15 @@ func LoadBytes(raw []byte) (*ValidatedConfig, error) {
 	var astErrs ValidationErrors
 	checkASTSafety(root, 1, &astErrs)
 	if len(astErrs) > 0 {
-		return nil, astErrs
+		return nil, nil, astErrs
 	}
 
 	parsed, errs := parseDocument(root)
-	valCfg, valErrs := validateParsed(parsed, &errs)
+	valCfg, summaries, valErrs := validateParsed(parsed, &errs)
 	if len(valErrs) > 0 {
-		return nil, valErrs
+		return nil, summaries, valErrs
 	}
-	return valCfg, nil
+	return valCfg, summaries, nil
 }
 
 func extractYAMLErrorLine(err error) int {

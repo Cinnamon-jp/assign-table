@@ -457,3 +457,186 @@ floor_tasks:
 		}
 	})
 }
+
+func TestE2EAllFloorsSummaryNormalAndError(t *testing.T) {
+	now := func() time.Time { return time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC) }
+
+	t.Run("normal_exit_shows_all_floors", func(t *testing.T) {
+		dir := t.TempDir()
+		yamlText := `
+title: "全階表示正常"
+floors:
+  1: [101, 102, 103]
+  2: [201, 202]
+  3: [301, 302]
+  4: [401]
+facilities: [401]
+floor_tasks:
+  1:
+    掃除A: 1
+    自室清掃: auto
+  2:
+    掃除B: 2
+    自室清掃: auto
+  3:
+    掃除C: 2
+`
+		if err := os.WriteFile(filepath.Join(dir, "input.yaml"), []byte(yamlText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, mode := range []string{"validate", "generate"} {
+			t.Run(mode, func(t *testing.T) {
+				var stdout, stderr bytes.Buffer
+				var code int
+				if mode == "validate" {
+					code = RunValidate(dir, &stdout, &stderr)
+				} else {
+					seed := int64(1)
+					code = RunGenerate(dir, &seed, now, &stdout, &stderr)
+				}
+				if code != 0 {
+					t.Fatalf("%s code=%d stderr=%s", mode, code, stderr.String())
+				}
+				out := stdout.String()
+				for _, want := range []string{
+					"各階の割り当て状況:",
+					"1階: 割当対象 3 室 / 明示タスク 1 人 / 自室清掃: auto = 2 人",
+					"2階: 割当対象 2 室 / 明示タスク 2 人 / 自室清掃: auto = 0 人（注意: 0人のため逆引きシートには表示されません）",
+					"3階: 割当対象 2 室 / 明示タスク 2 人（auto なし・一致）",
+					"4階: 割当対象 0 室（割り当て対象なし）",
+				} {
+					if !strings.Contains(out, want) {
+						t.Fatalf("%s stdout missing %q:\n%s", mode, want, out)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("validation_error_shows_all_floors_on_stderr", func(t *testing.T) {
+		dir := t.TempDir()
+		yamlText := `
+title: "全階表示エラー"
+floors:
+  1: [101, 102]
+  2: [201, 202]
+  3: [301, 302]
+  4: [401, 402]
+  5: [501, 502]
+  6: [601, 602]
+  7: [701, 702]
+facilities: [701]
+excluded_rooms: [701]
+floor_tasks:
+  1:
+    掃除: 1
+    自室清掃: auto
+  2:
+    掃除: 4
+    自室清掃: auto
+  3:
+    掃除: auto
+    別タスク: auto
+  4:
+    掃除: 3
+  5:
+    掃除: 1
+  7:
+    掃除: 1
+`
+		if err := os.WriteFile(filepath.Join(dir, "input.yaml"), []byte(yamlText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		if code := RunValidate(dir, &stdout, &stderr); code != 1 {
+			t.Fatalf("code=%d, want 1", code)
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("expected empty stdout, got: %s", stdout.String())
+		}
+		errOut := stderr.String()
+		for _, want := range []string{
+			"各階の割り当て状況:",
+			"1階: 割当対象 2 室 / 明示タスク 1 人 / 自室清掃: auto = 1 人",
+			"2階: 割当対象 2 室 / 明示タスク 4 人 / 自室清掃: auto = -2 人（2人不足）",
+			"3階: 割当対象 2 室 / 明示タスク 0 人（auto 複数指定エラー）",
+			"4階: 割当対象 2 室 / 明示タスク 3 人（auto なし・1人不足）",
+			"5階: 割当対象 2 室 / 明示タスク 1 人（auto なし・1人余剰）",
+			"6階: 割当対象 2 室（floor_tasks 未定義）",
+			"7階: 割当対象 1 室 / 明示タスク 1 人（auto なし・一致）（※重複エラーにより暫定値）",
+		} {
+			if !strings.Contains(errOut, want) {
+				t.Fatalf("stderr missing %q:\n%s", want, errOut)
+			}
+		}
+	})
+
+	t.Run("history_and_output_pdf_errors_show_all_floors_on_stderr", func(t *testing.T) {
+		dir := t.TempDir()
+		yamlText := `
+title: "後段エラー"
+floors:
+  1: [101, 102]
+  2: [201]
+floor_tasks:
+  1:
+    掃除: 1
+    自室清掃: auto
+  2:
+    掃除: 1
+`
+		if err := os.WriteFile(filepath.Join(dir, "input.yaml"), []byte(yamlText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "history.json"), []byte("{bad"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		if code := RunValidate(dir, &stdout, &stderr); code != 1 {
+			t.Fatalf("history error validate code=%d, want 1", code)
+		}
+		if !strings.Contains(stderr.String(), "各階の割り当て状況:") || !strings.Contains(stderr.String(), "2階: 割当対象 1 室 / 明示タスク 1 人（auto なし・一致）") {
+			t.Fatalf("expected all floors on history error:\n%s", stderr.String())
+		}
+
+		// Fix history.json, block output.pdf with directory.
+		if err := os.Remove(filepath.Join(dir, "history.json")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(dir, "output.pdf"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := RunGenerate(dir, nil, now, &stdout, &stderr); code != 1 {
+			t.Fatalf("output.pdf error generate code=%d, want 1", code)
+		}
+		if !strings.Contains(stderr.String(), "各階の割り当て状況:") || !strings.Contains(stderr.String(), "1階: 割当対象 2 室 / 明示タスク 1 人 / 自室清掃: auto = 1 人") {
+			t.Fatalf("expected all floors on output.pdf error:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("missing_or_syntax_error_omits_floor_summary_heading", func(t *testing.T) {
+		dir := t.TempDir()
+		var stdout, stderr bytes.Buffer
+		if code := RunValidate(dir, &stdout, &stderr); code != 1 {
+			t.Fatalf("missing input code=%d, want 1", code)
+		}
+		if strings.Contains(stderr.String(), "各階の割り当て状況:") {
+			t.Fatalf("unexpected summary heading on missing input:\n%s", stderr.String())
+		}
+
+		if err := os.WriteFile(filepath.Join(dir, "input.yaml"), []byte("title: [\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := RunValidate(dir, &stdout, &stderr); code != 1 {
+			t.Fatalf("syntax error code=%d, want 1", code)
+		}
+		if strings.Contains(stderr.String(), "各階の割り当て状況:") {
+			t.Fatalf("unexpected summary heading on syntax error:\n%s", stderr.String())
+		}
+	})
+}

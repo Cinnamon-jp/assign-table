@@ -9,7 +9,7 @@ import (
 
 const MaxRoomsPerFloor = 60
 
-func validateParsed(p *parsedInput, errs *ValidationErrors) (*ValidatedConfig, ValidationErrors) {
+func validateParsed(p *parsedInput, errs *ValidationErrors) (*ValidatedConfig, []FloorSummary, ValidationErrors) {
 	if !p.hasTitle {
 		*errs = append(*errs, ValidationError{
 			Path:    "title",
@@ -327,30 +327,48 @@ func validateParsed(p *parsedInput, errs *ValidationErrors) (*ValidatedConfig, V
 		}
 	}
 
+	summaries := make([]FloorSummary, 0, len(cfg.Floors))
+
 	for i := range cfg.Floors {
 		fc := &cfg.Floors[i]
 		pool := cfg.PoolRooms(fc.Floor)
 		pft, hasFT := ftMap[fc.Floor]
+		exclFix := exclFixByFloor[fc.Floor]
+		exclReg := exclByFloor[fc.Floor] - exclFix
 
-		if len(pool) > 0 && (!hasFT || len(pft.tasks) == 0) {
-			*errs = append(*errs, ValidationError{
-				Path:    fmt.Sprintf("floor_tasks.%d", fc.Floor),
-				Line:    pft.line,
-				Col:     pft.col,
-				Message: fmt.Sprintf("%d階に未割り当ての部屋（%s）が残っています。floor_tasks.%d に担当タスクを定義してください。", fc.Floor, formatRoomList(pool), fc.Floor),
-			})
-			continue
+		fs := FloorSummary{
+			Floor:                fc.Floor,
+			TotalRooms:           len(fc.Rooms),
+			FacilityCount:        facByFloor[fc.Floor],
+			VacantCount:          vacByFloor[fc.Floor],
+			ExcludedRegularCount: exclReg,
+			ExcludedFixedCount:   exclFix,
+			FixedRoleCount:       fixedEffByFloor[fc.Floor],
+			PoolCount:            len(pool),
+			HasPartitionErr:      hasPartitionErr[fc.Floor],
+			HasFloorTasks:        hasFT && len(pft.tasks) > 0,
 		}
 
-		if !hasFT || len(pft.tasks) == 0 {
+		if !fs.HasFloorTasks {
+			if len(pool) > 0 {
+				*errs = append(*errs, ValidationError{
+					Path:    fmt.Sprintf("floor_tasks.%d", fc.Floor),
+					Line:    pft.line,
+					Col:     pft.col,
+					Message: fmt.Sprintf("%d階に未割り当ての部屋（%s）が残っています。floor_tasks.%d に担当タスクを定義してください。", fc.Floor, formatRoomList(pool), fc.Floor),
+				})
+			}
+			summaries = append(summaries, fs)
 			continue
 		}
 
 		autoIdx := -1
+		multipleAuto := false
 		explicitSum := 0
 		for j, t := range pft.tasks {
 			if t.isAuto {
 				if autoIdx >= 0 {
+					multipleAuto = true
 					*errs = append(*errs, ValidationError{
 						Path:    fmt.Sprintf("floor_tasks.%d.%s", fc.Floor, t.name),
 						Line:    t.line,
@@ -365,13 +383,20 @@ func validateParsed(p *parsedInput, errs *ValidationErrors) (*ValidatedConfig, V
 			}
 		}
 
+		fs.ExplicitSum = explicitSum
+		fs.HasAuto = autoIdx >= 0
+		fs.MultipleAuto = multipleAuto
+		if autoIdx >= 0 && !multipleAuto {
+			fs.AutoTaskName = pft.tasks[autoIdx].name
+			fs.AutoCount = len(pool) - explicitSum
+		}
+		summaries = append(summaries, fs)
+
 		if autoIdx >= 0 {
 			autoCount := len(pool) - explicitSum
 			if autoCount < 0 {
 				msg := fmt.Sprintf("%d階の明示指定タスクの合計（%d人）が割り当て可能部屋数（%d室）を超えています（%d人不足）。", fc.Floor, explicitSum, len(pool), explicitSum-len(pool))
 				if !hasPartitionErr[fc.Floor] {
-					exclFix := exclFixByFloor[fc.Floor]
-					exclReg := exclByFloor[fc.Floor] - exclFix
 					msg += formatFloorBreakdown(len(fc.Rooms), facByFloor[fc.Floor], vacByFloor[fc.Floor], exclReg, exclFix, fixedEffByFloor[fc.Floor], len(pool))
 				}
 				*errs = append(*errs, ValidationError{
@@ -404,8 +429,6 @@ func validateParsed(p *parsedInput, errs *ValidationErrors) (*ValidatedConfig, V
 					msg = fmt.Sprintf("%d階のタスク人数合計（%d人）が割り当て可能部屋数（%d室）と一致しません（%d人余剰）。", fc.Floor, explicitSum, len(pool), len(pool)-explicitSum)
 				}
 				if !hasPartitionErr[fc.Floor] {
-					exclFix := exclFixByFloor[fc.Floor]
-					exclReg := exclByFloor[fc.Floor] - exclFix
 					msg += formatFloorBreakdown(len(fc.Rooms), facByFloor[fc.Floor], vacByFloor[fc.Floor], exclReg, exclFix, fixedEffByFloor[fc.Floor], len(pool))
 				}
 				*errs = append(*errs, ValidationError{
@@ -429,9 +452,9 @@ func validateParsed(p *parsedInput, errs *ValidationErrors) (*ValidatedConfig, V
 	}
 
 	if len(*errs) > 0 {
-		return nil, *errs
+		return nil, summaries, *errs
 	}
-	return cfg, nil
+	return cfg, summaries, nil
 }
 
 func formatFloorBreakdown(total, fac, vac, exclReg, exclFix, fixedEff, pool int) string {

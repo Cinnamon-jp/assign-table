@@ -749,3 +749,128 @@ func TestParseRoomSpecDirect(t *testing.T) {
 		t.Fatal("expected error for 100..105")
 	}
 }
+
+func TestLoadWithSummary(t *testing.T) {
+	t.Run("positive_all_floors_sorted", func(t *testing.T) {
+		raw := []byte(`
+title: "全階サマリー"
+floors:
+  4: [401, 402]
+  1: [101, 102, 103]
+  2: [201, 202]
+  3: [301, 302]
+facilities: [401, 402]
+floor_tasks:
+  1:
+    掃除A: 1
+    自室清掃: auto
+  2:
+    掃除B: 2
+    自室清掃: auto
+  3:
+    掃除C: 2
+`)
+		cfg, summaries, err := LoadBytesWithSummary(raw)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg == nil {
+			t.Fatal("expected non-nil cfg")
+		}
+		if len(summaries) != 4 {
+			t.Fatalf("len(summaries) = %d, want 4", len(summaries))
+		}
+		// Floor 1: auto > 0
+		if summaries[0].Floor != 1 || summaries[0].PoolCount != 3 || summaries[0].ExplicitSum != 1 || !summaries[0].HasAuto || summaries[0].AutoTaskName != "自室清掃" || summaries[0].AutoCount != 2 {
+			t.Fatalf("summaries[0] = %+v", summaries[0])
+		}
+		// Floor 2: auto == 0
+		if summaries[1].Floor != 2 || summaries[1].PoolCount != 2 || summaries[1].ExplicitSum != 2 || !summaries[1].HasAuto || summaries[1].AutoCount != 0 {
+			t.Fatalf("summaries[1] = %+v", summaries[1])
+		}
+		// Floor 3: no auto, exact match
+		if summaries[2].Floor != 3 || summaries[2].PoolCount != 2 || summaries[2].ExplicitSum != 2 || summaries[2].HasAuto || !summaries[2].HasFloorTasks {
+			t.Fatalf("summaries[2] = %+v", summaries[2])
+		}
+		// Floor 4: empty pool, omitted floor_tasks
+		if summaries[3].Floor != 4 || summaries[3].PoolCount != 0 || summaries[3].HasFloorTasks || summaries[3].FacilityCount != 2 {
+			t.Fatalf("summaries[3] = %+v", summaries[3])
+		}
+	})
+
+	t.Run("negative_validation_still_returns_all_floors", func(t *testing.T) {
+		raw := []byte(`
+title: "エラー混在"
+floors:
+  1: [101, 102]
+  2: [201, 202]
+  3: [301, 302]
+  4: [401, 402]
+  5: [501, 502]
+  6: [601, 602]
+  7: [701, 702]
+facilities: [701]
+excluded_rooms: [701]
+floor_tasks:
+  1:
+    掃除: 1
+    自室清掃: auto
+  2:
+    掃除: 3
+    自室清掃: auto
+  3:
+    掃除: auto
+    別タスク: auto
+  4:
+    掃除: 3
+  5:
+    掃除: 1
+  7:
+    掃除: 1
+`)
+		cfg, summaries, err := LoadBytesWithSummary(raw)
+		if err == nil || cfg != nil {
+			t.Fatalf("expected nil cfg and error, got cfg=%v err=%v", cfg, err)
+		}
+		if len(summaries) != 7 {
+			t.Fatalf("len(summaries) = %d, want 7", len(summaries))
+		}
+		// Floor 1 valid
+		if summaries[0].Floor != 1 || summaries[0].AutoCount != 1 {
+			t.Fatalf("floor 1 = %+v", summaries[0])
+		}
+		// Floor 2 auto shortage
+		if summaries[1].Floor != 2 || !summaries[1].HasAuto || summaries[1].AutoCount != -1 {
+			t.Fatalf("floor 2 = %+v", summaries[1])
+		}
+		// Floor 3 multiple auto
+		if summaries[2].Floor != 3 || !summaries[2].MultipleAuto {
+			t.Fatalf("floor 3 = %+v", summaries[2])
+		}
+		// Floor 4 no-auto shortage
+		if summaries[3].Floor != 4 || summaries[3].HasAuto || summaries[3].ExplicitSum != 3 || summaries[3].PoolCount != 2 {
+			t.Fatalf("floor 4 = %+v", summaries[3])
+		}
+		// Floor 5 no-auto surplus
+		if summaries[4].Floor != 5 || summaries[4].HasAuto || summaries[4].ExplicitSum != 1 || summaries[4].PoolCount != 2 {
+			t.Fatalf("floor 5 = %+v", summaries[4])
+		}
+		// Floor 6 missing floor_tasks
+		if summaries[5].Floor != 6 || summaries[5].HasFloorTasks || summaries[5].PoolCount != 2 {
+			t.Fatalf("floor 6 = %+v", summaries[5])
+		}
+		// Floor 7 partition error
+		if summaries[6].Floor != 7 || !summaries[6].HasPartitionErr {
+			t.Fatalf("floor 7 = %+v", summaries[6])
+		}
+	})
+
+	t.Run("early_failures_return_empty_summaries", func(t *testing.T) {
+		if cfg, summaries, err := LoadFileWithSummary(filepath.Join(t.TempDir(), "missing.yaml")); err == nil || cfg != nil || len(summaries) != 0 {
+			t.Fatalf("missing file: cfg=%v summaries=%v err=%v", cfg, summaries, err)
+		}
+		if cfg, summaries, err := LoadBytesWithSummary([]byte("title: [\n")); err == nil || cfg != nil || len(summaries) != 0 {
+			t.Fatalf("syntax error: cfg=%v summaries=%v err=%v", cfg, summaries, err)
+		}
+	})
+}

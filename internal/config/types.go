@@ -43,6 +43,26 @@ type TaskQuota struct {
 	IsAuto bool
 }
 
+// FloorSummary captures per-floor room pool and task/auto allocation counts,
+// populated even when validation fails so CLI diagnostics can report all floors.
+type FloorSummary struct {
+	Floor                int
+	TotalRooms           int
+	FacilityCount        int
+	VacantCount          int
+	ExcludedRegularCount int
+	ExcludedFixedCount   int
+	FixedRoleCount       int
+	PoolCount            int
+	HasPartitionErr      bool
+	HasFloorTasks        bool
+	ExplicitSum          int
+	HasAuto              bool
+	MultipleAuto         bool
+	AutoTaskName         string
+	AutoCount            int
+}
+
 // ValidationError records a structured configuration error with YAML path and source location.
 type ValidationError struct {
 	Path    string

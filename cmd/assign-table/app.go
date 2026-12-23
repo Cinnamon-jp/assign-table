@@ -16,9 +16,9 @@ import (
 	"assign.table/internal/solver"
 )
 
-func loadAndInspect(dir string, stderr io.Writer) (*config.ValidatedConfig, *history.History, int) {
+func loadAndInspect(dir string, stderr io.Writer) (*config.ValidatedConfig, []config.FloorSummary, *history.History, int) {
 	inputPath := filepath.Join(dir, "input.yaml")
-	cfg, err := config.LoadFile(inputPath)
+	cfg, summaries, err := config.LoadFileWithSummary(inputPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			absPath, absErr := filepath.Abs(inputPath)
@@ -32,17 +32,25 @@ func loadAndInspect(dir string, stderr io.Writer) (*config.ValidatedConfig, *his
 			if _, stErr := os.Stat(filepath.Join(dir, "input.yaml.txt")); stErr == nil {
 				fmt.Fprintln(stderr, "ヒント: 同じフォルダに input.yaml.txt が見つかりました。Windows で拡張子が二重（.txt）になっていないか確認し、ファイル名を input.yaml に変更してください。")
 			}
-			return nil, nil, 1
+			return nil, nil, nil, 1
 		}
 		fmt.Fprintf(stderr, "エラー: input.yaml の検証に失敗しました:\n%v\n", err)
-		return nil, nil, 1
+		if len(summaries) > 0 {
+			fmt.Fprintln(stderr)
+			printFloorSummaries(stderr, summaries)
+		}
+		return nil, summaries, nil, 1
 	}
 
 	histPath := filepath.Join(dir, "history.json")
 	hist, err := history.Load(histPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "エラー: %v\n", err)
-		return nil, nil, 1
+		if len(summaries) > 0 {
+			fmt.Fprintln(stderr)
+			printFloorSummaries(stderr, summaries)
+		}
+		return nil, summaries, nil, 1
 	}
 
 	printExcludedWarnings(stderr, cfg)
@@ -58,7 +66,7 @@ func loadAndInspect(dir string, stderr io.Writer) (*config.ValidatedConfig, *his
 		fmt.Fprintln(stderr, "※ 学期の切り替えなどで履歴をリセットしたい場合は、history.json（必要なら history.json.bak も）を手動で削除してから再実行してください。このまま続行します。")
 	}
 
-	return cfg, hist, 0
+	return cfg, summaries, hist, 0
 }
 
 func joinRooms(rooms []int) string {
@@ -114,15 +122,40 @@ func printRoomSummary(w io.Writer, cfg *config.ValidatedConfig) {
 		len(cfg.Floors), len(cfg.AllRooms()), len(cfg.FacilityRooms), len(cfg.VacantRooms), len(cfg.ExcludedRooms), fixedCount, roleSuffix, poolCount)
 }
 
-func printAutoSummary(w io.Writer, cfg *config.ValidatedConfig) {
-	for _, fc := range cfg.Floors {
-		for _, tq := range fc.Tasks {
-			if tq.IsAuto {
-				if tq.Count == 0 {
-					fmt.Fprintf(w, "  - %d階 %s: auto = 0 人（注意: 0人のため逆引きシートには表示されません）\n", fc.Floor, tq.Name)
-				} else {
-					fmt.Fprintf(w, "  - %d階 %s: auto = %d 人\n", fc.Floor, tq.Name, tq.Count)
-				}
+func printFloorSummaries(w io.Writer, summaries []config.FloorSummary) {
+	if len(summaries) == 0 {
+		return
+	}
+	fmt.Fprintln(w, "各階の割り当て状況:")
+	for _, fs := range summaries {
+		suffix := ""
+		if fs.HasPartitionErr {
+			suffix = "（※重複エラーにより暫定値）"
+		}
+		switch {
+		case !fs.HasFloorTasks && fs.PoolCount == 0:
+			fmt.Fprintf(w, "  - %d階: 割当対象 0 室（割り当て対象なし）%s\n", fs.Floor, suffix)
+		case !fs.HasFloorTasks && fs.PoolCount > 0:
+			fmt.Fprintf(w, "  - %d階: 割当対象 %d 室（floor_tasks 未定義）%s\n", fs.Floor, fs.PoolCount, suffix)
+		case fs.MultipleAuto:
+			fmt.Fprintf(w, "  - %d階: 割当対象 %d 室 / 明示タスク %d 人（auto 複数指定エラー）%s\n", fs.Floor, fs.PoolCount, fs.ExplicitSum, suffix)
+		case fs.HasAuto:
+			switch {
+			case fs.AutoCount > 0:
+				fmt.Fprintf(w, "  - %d階: 割当対象 %d 室 / 明示タスク %d 人 / %s: auto = %d 人%s\n", fs.Floor, fs.PoolCount, fs.ExplicitSum, fs.AutoTaskName, fs.AutoCount, suffix)
+			case fs.AutoCount == 0:
+				fmt.Fprintf(w, "  - %d階: 割当対象 %d 室 / 明示タスク %d 人 / %s: auto = 0 人（注意: 0人のため逆引きシートには表示されません）%s\n", fs.Floor, fs.PoolCount, fs.ExplicitSum, fs.AutoTaskName, suffix)
+			default:
+				fmt.Fprintf(w, "  - %d階: 割当対象 %d 室 / 明示タスク %d 人 / %s: auto = %d 人（%d人不足）%s\n", fs.Floor, fs.PoolCount, fs.ExplicitSum, fs.AutoTaskName, fs.AutoCount, -fs.AutoCount, suffix)
+			}
+		default:
+			switch {
+			case fs.ExplicitSum == fs.PoolCount:
+				fmt.Fprintf(w, "  - %d階: 割当対象 %d 室 / 明示タスク %d 人（auto なし・一致）%s\n", fs.Floor, fs.PoolCount, fs.ExplicitSum, suffix)
+			case fs.ExplicitSum > fs.PoolCount:
+				fmt.Fprintf(w, "  - %d階: 割当対象 %d 室 / 明示タスク %d 人（auto なし・%d人不足）%s\n", fs.Floor, fs.PoolCount, fs.ExplicitSum, fs.ExplicitSum-fs.PoolCount, suffix)
+			default:
+				fmt.Fprintf(w, "  - %d階: 割当対象 %d 室 / 明示タスク %d 人（auto なし・%d人余剰）%s\n", fs.Floor, fs.PoolCount, fs.ExplicitSum, fs.PoolCount-fs.ExplicitSum, suffix)
 			}
 		}
 	}
@@ -130,7 +163,7 @@ func printAutoSummary(w io.Writer, cfg *config.ValidatedConfig) {
 
 // RunValidate validates input.yaml and inspects history.json inside dir.
 func RunValidate(dir string, stdout, stderr io.Writer) int {
-	cfg, hist, code := loadAndInspect(dir, stderr)
+	cfg, summaries, hist, code := loadAndInspect(dir, stderr)
 	if code != 0 {
 		return code
 	}
@@ -138,8 +171,7 @@ func RunValidate(dir string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "設定ファイル（input.yaml）の検証に成功しました。")
 	fmt.Fprintf(stdout, "タイトル: %s\n", cfg.Title)
 	printRoomSummary(stdout, cfg)
-	fmt.Fprintln(stdout, "auto タスクの算出人数:")
-	printAutoSummary(stdout, cfg)
+	printFloorSummaries(stdout, summaries)
 	if len(hist.Rounds) == 0 {
 		fmt.Fprintln(stdout, "履歴: history.json なし（初回実行として扱われます）")
 	} else {
@@ -150,9 +182,18 @@ func RunValidate(dir string, stdout, stderr io.Writer) int {
 
 // RunGenerate solves assignments, builds and renders output.pdf, and commits history.json.
 func RunGenerate(dir string, seedOpt *int64, now func() time.Time, stdout, stderr io.Writer) int {
-	cfg, hist, code := loadAndInspect(dir, stderr)
+	cfg, summaries, hist, code := loadAndInspect(dir, stderr)
 	if code != 0 {
 		return code
+	}
+
+	printErrWithSummaries := func(format string, args ...any) int {
+		fmt.Fprintf(stderr, format, args...)
+		if len(summaries) > 0 {
+			fmt.Fprintln(stderr)
+			printFloorSummaries(stderr, summaries)
+		}
+		return 1
 	}
 
 	var seed int64
@@ -162,35 +203,30 @@ func RunGenerate(dir string, seedOpt *int64, now func() time.Time, stdout, stder
 		var err error
 		seed, err = solver.DefaultSeed()
 		if err != nil {
-			fmt.Fprintf(stderr, "エラー: %v\n", err)
-			return 1
+			return printErrWithSummaries("エラー: %v\n", err)
 		}
 	}
 
 	res, err := solver.Solve(cfg, hist, seed)
 	if err != nil {
-		fmt.Fprintf(stderr, "エラー: 割り当て計算に失敗しました: %v\n", err)
-		return 1
+		return printErrWithSummaries("エラー: 割り当て計算に失敗しました: %v\n", err)
 	}
 
 	vm, err := pdf.BuildViewModel(cfg, res)
 	if err != nil {
-		fmt.Fprintf(stderr, "エラー: 出力データの整合性検証に失敗しました: %v\n", err)
-		return 1
+		return printErrWithSummaries("エラー: 出力データの整合性検証に失敗しました: %v\n", err)
 	}
 
 	pdfBytes, err := pdf.Render(vm)
 	if err != nil {
-		fmt.Fprintf(stderr, "エラー: PDF の生成に失敗しました: %v\n", err)
-		return 1
+		return printErrWithSummaries("エラー: PDF の生成に失敗しました: %v\n", err)
 	}
 
 	nextHist := hist.Append(cfg.Title, res.Seed, res.RoomTasks, now)
 	pdfPath := filepath.Join(dir, "output.pdf")
 	histPath := filepath.Join(dir, "history.json")
 	if err := history.Commit(pdfPath, histPath, pdfBytes, nextHist); err != nil {
-		fmt.Fprintf(stderr, "エラー: %v\n", err)
-		return 1
+		return printErrWithSummaries("エラー: %v\n", err)
 	}
 
 	fmt.Fprintln(stdout, "割り当て表の生成が完了しました。")
@@ -199,8 +235,7 @@ func RunGenerate(dir string, seedOpt *int64, now func() time.Time, stdout, stder
 	if len(cfg.ExcludedRooms) > 0 {
 		printRoomSummary(stdout, cfg)
 	}
-	fmt.Fprintln(stdout, "auto タスクの算出人数:")
-	printAutoSummary(stdout, cfg)
+	printFloorSummaries(stdout, summaries)
 	fmt.Fprintf(stdout, "出力ファイル: %s, %s\n", pdfPath, histPath)
 	return 0
 }
